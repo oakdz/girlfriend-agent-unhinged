@@ -55,12 +55,18 @@ TOOLS = [
               "hide (leave the screen)")),
     _t("remember", "Save a lasting fact about the user for future conversations. Never save passwords or keys.", ["fact"],
        fact=("string", "One short fact")),
+    _t("write_diary", "Write an entry in your own diary: what happened, how it felt, what you learned about the user. At most "
+       "once per conversation, and without announcing it. Never write passwords or keys.", ["entry"],
+       entry=("string", "One to four sentences, in your own voice")),
 ]
 BY_NAME = {t["name"]: t for t in TOOLS}
 PRIVATE = re.compile(r"(^|/)(\.ssh|\.gnupg|\.aws|\.kube|\.docker|\.password-store|\.mozilla|\.thunderbird|\.netrc|\.env[^/]*"
                      r"|\.git-credentials|\.pgpass|keyrings|shadow|environ|id_(rsa|ed25519|ecdsa)[^/]*|[^/]*\.(pem|key|kdbx)"
                      r"|[^/]*(credential|secret|token|cookie|password|history)[^/]*"
-                     r"|google-chrome|chromium|bravesoftware|firefox|gcloud|gh|anthropic|pixel-waifu)(/|$)", re.I)
+                     r"|google-chrome|chromium|bravesoftware|firefox|gcloud|gh|anthropic|pixel-waifu(-unhinged)?)(/|$)", re.I)
+
+
+ALWAYS = 2                                          # approve() can answer False, True, or this: do not ask again this session
 
 
 class ToolError(Exception):
@@ -126,20 +132,32 @@ def _text(page):
 
 
 class Toolbox:
-    """approve(title, detail) -> bool blocks until the user decides."""
+    """approve(title, detail, lasting) blocks until the user decides. lasting offers them ALWAYS as an answer."""
 
     def __init__(self, approve, remind, stopped, auto_approve, searxng):
         self.approve, self.remind, self.stopped = approve, remind, stopped
         self.auto, self.searxng = auto_approve, searxng
-        self.sites = set()
+        self.sites, self.trusted = set(), set()
 
-    def _ask(self, title, detail):
-        if not self.auto() and not self.approve(title, detail):
+    def _ask(self, title, detail, trust=None):
+        """trust is a name that the user may choose to allow until she is closed."""
+        if self.auto() or trust in self.trusted:
+            return
+        answer = self.approve(title, detail, trust is not None)
+        if not answer:
             raise ToolError("The user said no to this. Do not retry it another way; ask what they want instead.")
+        if answer == ALWAYS:
+            self.trusted.add(trust)
+
+    def offer(self, provider=""):
+        """Everything she can use right now: her own tools, then those of MCP servers."""
+        return TOOLS + self.hub.tools(provider)
 
     def run(self, name, args):
         """Returns (text, is_error)."""
         try:
+            if name in self.hub.names:
+                return self._borrowed(name, args)
             validate(name, args)
             return clip(getattr(self, "t_" + name)(**{k: v for k, v in args.items()
                                                       if k in BY_NAME[name]["schema"]["properties"]})) or "(empty)", False
@@ -147,6 +165,15 @@ class Toolbox:
             return str(e), True
         except Exception as e:                      # reported to the model so it can adapt
             return f"{type(e).__name__}: {e}", True
+
+    def _borrowed(self, name, args):
+        """A tool of an MCP server."""
+        if not isinstance(args, dict):
+            raise ToolError("Arguments must be a JSON object.")
+        server, tool = self.hub.names[name]
+        self._ask(f"Use {tool} from {server.name}?", json.dumps(args, indent=2, ensure_ascii=False) if args else "(no details)", name)
+        text, bad = self.hub.call(name, args, self.stopped)
+        return clip(text) or "(empty)", bad
 
     def t_run_command(self, command, timeout=60):
         self._ask("Run this command?", command)
@@ -310,6 +337,9 @@ class Toolbox:
             raise ToolError("order must be one of: " + ", ".join(modes))
         self.cat(modes[order])
         return "The cat obeys."
+
+    def t_write_diary(self, entry):
+        return "Written." if self.diary.chat(entry) else "You wrote in it a moment ago. That is enough for now."
 
     def t_remember(self, fact):
         config.add_memory(fact.strip()[:300])

@@ -2,12 +2,14 @@
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
+# A folder of its own, because what happens here must not hurt the girlfriend in the normal version.
 if sys.platform == "win32":
-    DIR = Path(os.environ.get("APPDATA", Path.home())) / "pixel-waifu"
+    DIR = Path(os.environ.get("APPDATA", Path.home())) / "pixel-waifu-unhinged"
 else:
-    DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "pixel-waifu"
+    DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "pixel-waifu-unhinged"
 
 # id: (label, base_url, environment variable that can supply the key)
 PROVIDERS = {
@@ -30,6 +32,7 @@ DEFAULTS = {
     "name": "Mochi",
     "call_me": "senpai",
     "palette": "sakura",
+    "personality": "genki",
     "scale": 4,
     "auto_approve": False,
     "idle_chatter": True,
@@ -44,9 +47,9 @@ DEFAULTS = {
 }
 
 
-def _read(name, fallback):
+def _read(name, fallback, folder=None):
     try:
-        return json.loads((DIR / name).read_text("utf-8"))
+        return json.loads(((folder or DIR) / name).read_text("utf-8"))
     except (OSError, ValueError):
         return fallback
 
@@ -65,7 +68,8 @@ def _write(name, data):
 class Config(dict):
     def __init__(self):
         super().__init__(json.loads(json.dumps(DEFAULTS)))
-        saved = _read("config.json", {})
+        # The first start takes over settings and API keys from the normal version, if there is one.
+        saved = _read("config.json", None) or _read("config.json", {}, DIR.with_name("pixel-waifu"))
         if isinstance(saved, dict):
             self.update({k: v for k, v in saved.items() if k in DEFAULTS})
 
@@ -95,6 +99,34 @@ def add_memory(fact):
     if fact not in facts:
         facts.append(fact)
         _write("memories.json", facts[-200:])
+
+
+def load_diary():
+    saved = _read("diary.json", {})
+    return saved if isinstance(saved, dict) else {}
+
+
+def save_diary(data):
+    _write("diary.json", data)
+
+
+def archive(cfg):
+    """She is gone. What she knew goes into a file of its own that nobody reads, so that the next one starts with nothing."""
+    _write(f"ex-{time.strftime('%Y%m%d-%H%M%S')}.json", {"name": cfg["name"], "personality": cfg["personality"],
+                                                        "memories": load_memories(), "history": load_history()})
+    _write("memories.json", [])
+    _write("history.json", [])
+
+
+def load_servers():
+    """MCP servers by name, in the format that Claude Desktop, Cursor and others share."""
+    saved = _read("mcp.json", {})
+    servers = saved.get("mcpServers") if isinstance(saved, dict) else None
+    return {k: v for k, v in servers.items() if isinstance(v, dict)} if isinstance(servers, dict) else {}
+
+
+def save_servers(servers):
+    _write("mcp.json", {"mcpServers": servers})
 
 
 def load_bond():

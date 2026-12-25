@@ -11,12 +11,22 @@ PALETTES = {
     "lavender": {"hair": "#b79cf0", "hair_d": "#8768c9", "hair_l": "#dccdff", "line": "#38265e", "eye": "#e0609a", "eye_d": "#8c2a63"},
     "mint": {"hair": "#7fdcc8", "hair_d": "#45a99a", "hair_l": "#c2f7ea", "line": "#1d4a50", "eye": "#f0a03c", "eye_d": "#9c5418"},
     "midnight": {"hair": "#4d5580", "hair_d": "#333859", "hair_l": "#7f8bc0", "line": "#171a30", "eye": "#e2506a", "eye_d": "#7d1c3a"},
+    "honey": {"hair": "#f7d070", "hair_d": "#d19a3c", "hair_l": "#fff0b8", "line": "#5c3a1c", "eye": "#4fae72", "eye_d": "#1f5f3f"},
+    "cherry": {"hair": "#dd5468", "hair_d": "#a3304c", "hair_l": "#ff98a0", "line": "#471425", "eye": "#f0b545", "eye_d": "#9c5f16"},
+    "snow": {"hair": "#e4e8f6", "hair_d": "#a9b1d1", "hair_l": "#ffffff", "line": "#3a3e5e", "eye": "#8a7bf0", "eye_d": "#43389c"},
 }
 SKIN, SKIN_D, BLUSH = "#ffe3d3", "#f3b9a6", "#ff9d9d"
 WHITE, CREAM, CREAM_D = "#ffffff", "#fff6ee", "#dccfdd"
 NAVY, NAVY_D, NAVY_L = "#3d4a7c", "#2b3459", "#5a6aa6"
 RED, RED_D = "#ef5a6f", "#b8354f"
 TIGHTS, TIGHTS_D, BOOT, BOOT_L = "#54486b", "#40365a", "#8a5240", "#b8765c"
+STONE, STONE_D, STONE_L, GRASS, GRASS_D = "#a4abc0", "#7b829b", "#cdd2e0", "#7cc46a", "#4f9650"
+BOOK, BOOK_D, BOOK_L, GOLD = "#7058c4", "#4d3a94", "#9a86e6", "#ffd166"
+GLYPHS = {"R": ("XXX.", "X..X", "X..X", "XXX.", "X.X.", "X..X", "X..X"), "I": ("X",) * 7,
+          "P": ("XXX.", "X..X", "X..X", "XXX.", "X...", "X...", "X..."), "B": ("XXX.", "X..X", "X..X", "XXX.", "X..X", "X..X", "XXX."),
+          "L": ("X...",) * 6 + ("XXXX",), "A": (".XX.", "X..X", "X..X", "XXXX", "X..X", "X..X", "X..X"),
+          "M": ("X...X", "XX.XX", "X.X.X", "X.X.X", "X...X", "X...X", "X...X"), "!": ("X", "X", "X", "X", "X", ".", "X")}
+SMALL_HEART = ("X.X", "XXX", ".X.")
 
 MOODS = ("neutral", "happy", "sad", "angry", "shy", "surprised", "think", "sleepy", "smug")
 
@@ -62,6 +72,18 @@ class Layer(dict):
                 r = max(0.6, widths[i] + (widths[i + 1] - widths[i]) * t)
                 self.ellipse(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, r, r, c, clip)
 
+    def stamp(self, x, y, rows, c):
+        for dy, row in enumerate(rows):
+            for dx, cell in enumerate(row):
+                if cell == "X":
+                    self[(x + dx, y + dy)] = c
+
+    def write(self, x, y, word, c, bold=False):
+        for ch in word:
+            for b in range(1 + bold):
+                self.stamp(x + b, y, GLYPHS[ch], c)
+            x += len(GLYPHS[ch][0]) + 1 + bold
+
     def mirror(self):
         for (x, y), c in list(self.items()):
             self[(W - 1 - x, y)] = c
@@ -72,14 +94,27 @@ class Layer(dict):
                 self.setdefault((x + dx, y + dy), c)
 
 
+def to_image(layer, w=W, h=H):
+    img = QImage(w, h, QImage.Format_ARGB32)
+    img.fill(0)
+    cache = {}
+    for (x, y), c in layer.items():
+        if 0 <= x < w and 0 <= y < h:
+            img.setPixel(x, y, cache.setdefault(c, QColor(c).rgba()))
+    return img
+
+
 LOOP = 36                                      # every animation repeats after this many ticks
 SPIN = 2 * math.pi / LOOP
 
 
 @functools.lru_cache(maxsize=400)
 def draw(palette="sakura", mood="neutral", mouth=0, blink=False, tick=0, action="idle"):
-    """Return a W x H QImage. action: idle | work | drag | wave | walk-left | walk-right | carry-left | carry-right | lift | hug | sulk (back turned)."""
+    """Return a W x H QImage. action: idle | work | read | drag | wave | walk-left | walk-right | carry-left | carry-right | lift | hug
+    | sulk (back turned) | grave (what is left of her)."""
     p = PALETTES.get(palette, PALETTES["sakura"])
+    if action == "grave":
+        return to_image(_grave(p))
     line = p["line"]
     out = Layer()
     drag = action == "drag"
@@ -184,6 +219,8 @@ def draw(palette="sakura", mood="neutral", mouth=0, blink=False, tick=0, action=
         down = [[(24, 41), (20, 48), (20 + swing, 52)], [(24, 41), (20, 48), (20 - swing, 52)]]
     if action == "work":
         late_arms = [[(24, 42), (20, 48), (25, 51 + typing)], [(24, 42), (20, 48), (25, 52 - typing)]]
+    elif action == "read":
+        late_arms = [[(24, 42), (18, 49), (19, 56)], [(24, 42), (18, 49), (19, 56 - 2 * (tick % 12 in (0, 1)))]]
     elif drag:
         late_arms = up
     elif carry:                                # both hands over her head
@@ -229,6 +266,18 @@ def draw(palette="sakura", mood="neutral", mouth=0, blink=False, tick=0, action=
         l.rect(20, 51, 43, 52, "#e6eaf5")
         l.ellipse(31.5, 57, 2, 2, RED)
         put(l)
+    if action == "read":                       # an open diary, seen from behind
+        l = Layer()
+        l.poly([(19, 48), (31, 50), (31, 61), (19, 59)], BOOK)
+        l.poly([(44, 48), (32, 50), (32, 61), (44, 59)], BOOK)
+        l.rect(31, 50, 32, 61, BOOK_D)
+        l.stamp(37, 53, SMALL_HEART, GOLD)
+        put(l)
+        l = Layer()
+        for i in range(12):                    # the pages stick out on top
+            l.px(20 + i, 47 + i // 6, WHITE)
+            l.px(43 - i, 47 + i // 6, WHITE)
+        put(l, 0, None)
     if late_arms:
         arm(late_arms)
 
@@ -250,13 +299,51 @@ def draw(palette="sakura", mood="neutral", mouth=0, blink=False, tick=0, action=
         for dx, dy in ((0, 1), (1, 1), (1, 0), (3, 0), (3, 1), (4, 1), (0, 3), (1, 3), (1, 4), (3, 3), (4, 3), (3, 4)):
             out[(54 + dx, 3 + dy)] = RED
 
-    img = QImage(W, H, QImage.Format_ARGB32)
-    img.fill(0)
-    cache = {}
-    for (x, y), c in out.items():
-        if 0 <= x < W and 0 <= y < H:
-            img.setPixel(x, y, cache.setdefault(c, QColor(c).rgba()))
-    return img
+    return to_image(out)
+
+
+def _grave(p):
+    """A headstone with her ears and one of her ribbons."""
+    out = Layer()
+
+    def put(layer, ol):
+        layer.outline(ol)
+        out.update(layer)
+
+    l = Layer()
+    l.poly([(18, 40), (17, 24), (30, 33)], p["hair"])
+    l.poly([(20, 37), (19, 28), (27, 34)], BLUSH, clip=True)
+    l.mirror()
+    put(l, p["line"])
+    l = Layer()
+    l.ellipse(31.5, 46, 17, 15, STONE)
+    l.rect(15, 46, 48, 72, STONE)
+    l.rect(45, 44, 48, 72, STONE_D)
+    l.stroke([(18, 46), (21, 38), (28, 34)], [.7, .8, .6], STONE_L, clip=True)
+    l.rect(16, 47, 16, 70, STONE_L)
+    l.write(25, 43, "RIP", "#4a4f68", bold=True)
+    l.stamp(30, 54, SMALL_HEART, RED)
+    for x, y in ((37, 62), (38, 63), (38, 64), (39, 65), (38, 66), (39, 67), (40, 68)):    # a crack
+        l.px(x, y, STONE_D)
+    put(l, "#3b3f57")
+    l = Layer()                                # the ribbon, left on one ear
+    l.poly([(47, 33), (54, 28), (54, 37)], RED)
+    l.poly([(47, 33), (41, 28), (40, 36)], RED)
+    l.rect(46, 31, 48, 35, RED_D)
+    put(l, RED_D)
+    l = Layer()
+    l.rect(9, 73, 54, 75, GRASS)
+    for x, h in ((9, 3), (12, 5), (15, 2), (47, 3), (50, 6), (53, 4), (22, 2), (38, 2)):
+        l.rect(x, 73 - h, x, 73, GRASS if x % 2 else GRASS_D)
+    put(l, "#2f5a3a")
+    l = Layer()                                # a flower
+    l.rect(12, 62, 12, 70, GRASS_D)
+    for dx, dy in ((0, -2), (0, 2), (-2, 0), (2, 0), (1, 1), (-1, -1), (1, -1), (-1, 1)):
+        l.px(12 + dx, 60 + dy, WHITE)
+    l.rect(11, 60, 13, 60, GOLD)
+    l.rect(12, 59, 12, 61, GOLD)
+    put(l, "#5a6a80")
+    return out
 
 
 def _back_of_head(put, p, bob):

@@ -4,6 +4,7 @@ import time
 
 from . import config
 
+START = 60
 COST = {"drop": 12, "shake": 9, "poke": 6, "scold": 8}
 GAIN = {"pat": 3, "hug": 5, "sorry": 3, "chat": 1}
 HEAL = {"pat": 1, "hug": 2, "sorry": 1}             # progress towards being forgiven
@@ -25,13 +26,14 @@ class Bond:
     def __init__(self, cfg):
         self.cfg = cfg
         saved = config.load_bond()
-        self.love = max(0, min(100, int(saved.get("love", 60))))
+        self.love = max(0, min(100, int(saved.get("love", START))))
+        self.dead = bool(saved.get("dead"))         # shot, and there is no new girlfriend yet
         self.sulk_until = float(saved.get("sulk_until", 0))
         self.healed, self.recent = 0, []
 
     def save(self):
         try:
-            config.save_bond({"love": self.love, "sulk_until": self.sulk_until})
+            config.save_bond({"love": self.love, "sulk_until": self.sulk_until, "dead": self.dead})
         except OSError:
             pass
 
@@ -39,6 +41,26 @@ class Bond:
     def sulking(self):
         left = self.sulk_until - time.time()
         return self.cfg["moody"] and 0 < left <= SULK_SECONDS
+
+    @property
+    def over(self):
+        """Nothing left between you. This is what unlocks the shotgun."""
+        return self.cfg["moody"] and self.love == 0 and not self.dead
+
+    def die(self):
+        self.dead, self.sulk_until = True, 0
+        self.save()
+
+    def restart(self):
+        """Somebody new."""
+        self.love, self.dead, self.sulk_until, self.healed, self.recent = START, False, 0, 0, []
+        self.save()
+
+    def shock(self, points):
+        """She read the diary of the one before her. Counts three times as much as talk, but it never ends things by itself."""
+        if self.cfg["moody"]:
+            self.love = max(5, min(100, self.love + 3 * max(-10, min(5, points))))
+            self.save()
 
     def annoy(self, how, cost=None):
         """Returns True if this was the last straw and she starts sulking."""

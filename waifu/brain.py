@@ -10,9 +10,11 @@ import urllib.request
 from PySide6.QtCore import QObject, Signal
 
 from . import config
+from .diary import Diary
 from .persona import love_score, split_mood, system_prompt
+from .servers import Hub
 from .stage import Job
-from .tools import TOOLS, Toolbox
+from .tools import Toolbox
 
 MAX_STEPS = 30
 CLOUD_CHARS = 400_000
@@ -96,7 +98,7 @@ class Brain(QObject):
     text = Signal(str)              # visible text of the current reply so far
     mood = Signal(str)
     tool = Signal(str, str)         # name, short description
-    ask = Signal(str, str)          # approval request; answer with decide()
+    ask = Signal(str, str, bool)    # approval request; answer with decide(). True: ALWAYS is an answer too
     remind = Signal(float, str)
     act = Signal(object)            # a stage.Job to perform
     cat = Signal(str)               # new order for her cat
@@ -122,15 +124,19 @@ class Brain(QObject):
         self.box.perform = self._perform
         self.box.own_windows = set                  # both replaced by the UI
         self.box.last_window = lambda: 0
+        self.hub = self.box.hub = Hub()             # MCP servers
+        self.diary = self.box.diary = Diary(cfg)
         self.sock = None
 
     # ---- called from the UI thread
-    def send(self, text, angry=False, sulk=False):
+    def send(self, text, angry=False, sulk=False, event=""):
+        """event: something happened to her, and text tells her about it. The user did not write it, and sees event instead."""
         if self.busy:
             return False
         self.busy, self.angry, self.sulk, self.love = True, angry, sulk, None
         self._stop.clear()
-        threading.Thread(target=self._run, args=(text,), daemon=True).start()
+        self.hub.refresh()
+        threading.Thread(target=self._run, args=(text, event), daemon=True).start()
         return True
 
     def stop(self):
@@ -144,7 +150,7 @@ class Brain(QObject):
                 pass
 
     def decide(self, yes):
-        self._yes = yes and not self._stop.is_set()
+        self._yes = False if self._stop.is_set() else yes
         self._answer.set()
 
     def reset(self):
@@ -156,11 +162,11 @@ class Brain(QObject):
         config.save_history([])
 
     # ---- worker thread
-    def _approve(self, title, detail):
+    def _approve(self, title, detail, lasting=False):
         self._answer.clear()
         if self._stop.is_set():
             return False
-        self.ask.emit(title, detail)
+        self.ask.emit(title, detail, lasting)
         self._answer.wait()
         return self._yes
 
@@ -179,7 +185,7 @@ class Brain(QObject):
             self.mood.emit(mood)
         self.text.emit(clean)
 
-    def _run(self, text):
+    def _run(self, text, event):
         self.said = []                              # finished text of each step
         self.live = ""                              # text of the step being streamed
         self.acts = []
@@ -220,7 +226,8 @@ class Brain(QObject):
         reply = "\n\n".join(s for s in (split_mood(t)[0] for t in self.said) if s)
         note = f"\n(Tools I used: {'; '.join(self.acts)})" if self.acts else ""
         if ok or reply or note:
-            self.transcript += [{"role": "user", "text": text}, {"role": "assistant", "text": (reply or "(no reply)") + note}]
+            self.transcript += [{"role": "user", "text": text, **({"event": event} if event else {})},
+                                {"role": "assistant", "text": (reply or "(no reply)") + note}]
         try:
             config.save_history(self.transcript)
         except OSError:
@@ -237,7 +244,7 @@ class Brain(QObject):
         self.size += len(str(msg)) if size is None else size
 
     def _rebuild(self, budget):
-        self.system, self.native, self.size = system_prompt(self.cfg), [], 0
+        self.system, self.native, self.size = system_prompt(self.cfg, self.diary), [], 0
         keep = []
         for item in reversed(self.transcript[-60:]):
             budget -= len(item["text"])
@@ -257,7 +264,7 @@ class Brain(QObject):
 
     def _call(self, name, args):
         self._check()
-        if self.sulk:
+        if self.sulk and name != "write_diary":
             return "You are giving them the silent treatment, so nothing was run. Just answer.", True
         brief = ""
         if isinstance(args, dict):
@@ -283,7 +290,7 @@ class Brain(QObject):
                                             "claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8", "claude-sonnet-4-6")):
             extra["output_config"] = {"effort": "high"}
         tools = [{"name": t["name"], "description": t["description"], "input_schema": t["schema"]}
-                 for t in TOOLS if t["name"] != "web_search"]
+                 for t in self.box.offer() if t["name"] != "web_search"]
         tools.append({"type": "web_search_20250305", "name": "web_search", "max_uses": 5})   # runs on Anthropic's side
         with self.client.beta.messages.stream(model=model, max_tokens=32000, system=self.system, tools=tools,
                                               messages=self.native, cache_control={"type": "ephemeral"}, **extra) as s:
@@ -314,7 +321,7 @@ class Brain(QObject):
     def _step_openai(self, model):
         client = _openai(self.cfg, self.cfg["provider"])
         tools = [{"type": "function", "function": {"name": t["name"], "description": t["description"],
-                                                   "parameters": t["schema"]}} for t in TOOLS]
+                                                   "parameters": t["schema"]}} for t in self.box.offer(self.cfg["provider"])]
         calls, finish, reasoning = [], None, ""
         # Only DeepSeek: other servers can reject this setting on models that do not reason.
         extra = {"reasoning_effort": "max"} if self.angry and self.cfg["provider"] == "deepseek" else {}
@@ -372,7 +379,7 @@ class Brain(QObject):
                 "messages": [{"role": "system", "content": self.system}] + self.native}
         if getattr(self, "no_tools", None) != model:
             body["tools"] = [{"type": "function", "function": {"name": t["name"], "description": t["description"],
-                                                               "parameters": t["schema"]}} for t in TOOLS]
+                                                               "parameters": t["schema"]}} for t in self.box.offer()]
         u = urllib.parse.urlsplit(self.cfg.url("ollama"))
         kind = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
         conn = kind(u.hostname, u.port, timeout=900)

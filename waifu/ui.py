@@ -1,4 +1,4 @@
-"""Windows: the girl herself, her speech bubble, the chat panel and settings."""
+"""Windows: the girl herself, her speech bubble, the chat panel and settings. App ties everything together."""
 import html
 import random
 import re
@@ -14,8 +14,10 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFor
                                QTextBrowser, QVBoxLayout, QWidget, QWidgetAction)
 
 from . import brain as brains
-from . import bond, catsprite, desktop, persona, sprite, stage
+from . import bond, catsprite, config, desktop, ending, persona, servers, sprite, stage
 from .config import PROVIDERS
+from .screen import area_at, clamp, in_use, on_wayland, overlay_flags, pixel_scale
+from .tools import ALWAYS
 
 INK, PAPER, PINK, ROSE = "#5a2648", "#fff6fa", "#ffd3e4", "#e8588f"
 ART = Path(__file__).resolve().parent.as_posix()
@@ -85,42 +87,8 @@ def hearts(love, scale=2):
 
 VERBS = {"run_command": "running", "read_file": "reading", "write_file": "writing", "list_dir": "looking in", "web_search": "searching",
          "fetch_url": "visiting", "open_thing": "opening", "system_info": "checking the clock", "set_reminder": "setting a reminder",
-         "remember": "remembering", "type_text": "typing", "tell_cat": "telling the cat to"}
+         "remember": "remembering", "type_text": "typing", "tell_cat": "telling the cat to", "write_diary": "writing in her diary"}
 CAT_MODES = (("cursor", "Follow my cursor"), ("her", "Stay with her"), ("sit", "Sit there"), ("off", "Go away"))
-
-
-def pixel_scale(img, size):
-    """Nearest-neighbour, so pixels stay crisp squares."""
-    return img.scaled(size, Qt.IgnoreAspectRatio, Qt.FastTransformation)
-
-
-def on_wayland():
-    return QGuiApplication.platformName().startswith("wayland")
-
-
-def overlay_flags(cfg):
-    flags = Qt.Tool | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint | Qt.WindowDoesNotAcceptFocus
-    if cfg["always_on_top"]:
-        flags |= Qt.WindowStaysOnTopHint
-    if QGuiApplication.platformName() == "xcb":
-        flags |= Qt.X11BypassWindowManagerHint      # tiling WMs must not tile or frame her
-    return flags
-
-
-def in_use():
-    """One of our own menus or windows has the user's attention, so nothing may climb over it."""
-    return QApplication.activePopupWidget() or QApplication.activeWindow()
-
-
-def area_at(point):
-    return (QGuiApplication.screenAt(point) or QGuiApplication.primaryScreen()).availableGeometry()
-
-
-def clamp(rect):
-    a = area_at(rect.center())
-    x = max(a.left(), min(rect.x(), a.right() + 1 - rect.width()))
-    y = max(a.top(), min(rect.y(), a.bottom() + 1 - rect.height()))
-    return QPoint(x, y)
 
 
 class Girl(QWidget):
@@ -129,6 +97,7 @@ class Girl(QWidget):
     dropped = Signal(bool)                          # True when thrown or dropped, False when put down gently
     hugged = Signal()
     shaken = Signal()
+    shot = Signal()
     moved = Signal()
     menu = Signal(QPoint)
 
@@ -144,6 +113,7 @@ class Girl(QWidget):
         self.rub_x, self.rub_dir, self.rubs = None, 0, []
         self.frozen = False                         # stands still while her menu is open
         self.acting = None                          # pose set by the stage, wins over everything
+        self.armed = self.dead = False              # somebody aims a shotgun at her; only her gravestone is left
         self.fall_speed, self.trail = None, []
         self.shake_x, self.shake_dir, self.shakes = 0, 0, []
         self.gravity = QTimer(self, interval=16, timeout=self.fall)
@@ -178,7 +148,8 @@ class Girl(QWidget):
         if self.goal is not None and action == "idle":
             action = "walk-left" if self.goal < self.x() else "walk-right"
         action = self.acting or action
-        key = (self.cfg["palette"], mood, mouth, blink, self.tick % sprite.LOOP, action)
+        key = self.key = ((self.cfg["palette"], "neutral", 0, False, 0, "grave") if self.dead else
+                          (self.cfg["palette"], mood, mouth, blink, self.tick % sprite.LOOP, action))
         if key not in self.frames:
             if len(self.frames) > 150:
                 self.frames.pop(next(iter(self.frames)))
@@ -196,6 +167,8 @@ class Girl(QWidget):
     def walk(self):
         """Stroll to a random spot on the current screen, keeping her height."""
         if self.acting or on_wayland() or self.start is not None or self.fall_speed is not None:  # Wayland does not let windows move themselves
+            return
+        if self.armed or self.dead:
             return
         a = area_at(self.geometry().center())
         low, high = a.left(), a.right() + 1 - self.width()
@@ -231,8 +204,18 @@ class Girl(QWidget):
     def talk(self, seconds):
         self.talk_until = time.monotonic() + seconds
 
+    def arm(self, on):
+        """While somebody aims at her, a click on her is a shot."""
+        self.armed = on
+        if on:
+            self.setCursor(Qt.CrossCursor)
+        else:
+            self.unsetCursor()
+
     def mousePressEvent(self, e):
-        if e.button() == Qt.LeftButton and not self.acting:
+        if e.button() == Qt.LeftButton and self.armed:
+            self.shot.emit()
+        elif e.button() == Qt.LeftButton and not self.acting:
             self.start = e.globalPosition().toPoint()
             self.grab_at = self.start - self.pos()
             self.gravity.stop()                     # caught in mid-air
@@ -256,6 +239,8 @@ class Girl(QWidget):
                 self.move(now - self.grab_at)
                 self.moved.emit()
                 self.track(now)
+            return
+        if self.armed or self.dead:
             return
         # Rubbing back and forth over her head counts as a headpat.
         if e.position().y() < self.height() * 0.3:
@@ -546,8 +531,9 @@ def to_html(text):
 class Panel(QWidget):
     send = Signal(str, bool)                        # text, angry
     stop = Signal()
-    decide = Signal(bool)
+    decide = Signal(int)                            # False, True or ALWAYS
     settings = Signal()
+    gun = Signal()
 
     def __init__(self, cfg):
         super().__init__()
@@ -577,8 +563,13 @@ class Panel(QWidget):
         bond_line.setContentsMargins(0, 0, 0, 0)
         self.bond_hearts = QLabel()
         self.bond_text = QLabel(objectName="small", textFormat=Qt.PlainText)
+        self.shotgun = QPushButton("Shotgun", objectName="tiny", visible=False, clicked=lambda: self.gun.emit(),
+                                   toolTip="It is over. Click, then click her.")
+        self.shotgun.setFocusPolicy(Qt.NoFocus)
+        self.shotgun.setFixedSize(74, 22)
         bond_line.addWidget(self.bond_hearts)
         bond_line.addWidget(self.bond_text, 1)
+        bond_line.addWidget(self.shotgun)
         info.addWidget(self.title)
         info.addWidget(self.sub)
         info.addWidget(self.bond_row)
@@ -603,8 +594,9 @@ class Panel(QWidget):
         col.addWidget(self.ask_text)
         btns = QHBoxLayout()
         self.no = QPushButton("Nope", clicked=lambda: self._decide(False))
+        self.always = QPushButton("Always", clicked=lambda: self._decide(ALWAYS), toolTip="Do not ask about this tool again until I quit")
         self.yes = QPushButton("Allow once", objectName="go", clicked=lambda: self._decide(True))
-        for b in (self.no, self.yes):
+        for b in (self.no, self.always, self.yes):
             b.setFocusPolicy(Qt.NoFocus)            # so typing can never approve something by accident
             btns.addWidget(b)
         col.addLayout(btns)
@@ -643,7 +635,8 @@ class Panel(QWidget):
     def show_bond(self, bond):
         self.bond_row.setVisible(self.cfg["moody"])
         self.bond_hearts.setPixmap(hearts(bond.love))
-        self.bond_text.setText(f"{bond.love}  {bond.status()}")
+        self.bond_text.setText("0" if bond.over else f"{bond.love}  {bond.status()}")     # the button needs the room
+        self.shotgun.setVisible(bond.over)
 
     def show_face(self, mood, away):
         key = (self.cfg["palette"], mood, away)
@@ -694,13 +687,15 @@ class Panel(QWidget):
         self.busy = busy
         self.button.setText("Stop" if busy else "Send")
         self.button.setEnabled(True)
+        self.shotgun.setEnabled(not busy)
         if not busy:
             self.askbox.hide()
             self.status("")
 
-    def ask(self, title, detail):
+    def ask(self, title, detail, lasting):
         self.ask_title.setText(title)
         self.ask_text.setPlainText(detail)
+        self.always.setVisible(lasting)
         self.askbox.show()
         self.follow = True
         self.paint_timer.start()
@@ -765,9 +760,9 @@ class Settings(QDialog):
     listed = Signal(str, list, str)
     pulling = Signal(str, bool)
 
-    def __init__(self, cfg):
+    def __init__(self, cfg, brain):
         super().__init__()
-        self.cfg = cfg
+        self.cfg, self.hub, self.trusted = cfg, brain.hub, brain.box.trusted
         self.setWindowTitle(f"{cfg['name']} settings")
         self.setWindowFlag(Qt.WindowStaysOnTopHint, cfg["always_on_top"])
         self.setMinimumWidth(500)
@@ -819,6 +814,11 @@ class Settings(QDialog):
         self.palette_box.addItems(list(sprite.PALETTES))
         self.palette_box.setCurrentText(cfg["palette"])
         form.addRow("Hair", self.palette_box)
+        self.kind = QComboBox()
+        for key, (label, *_) in persona.PERSONALITIES.items():
+            self.kind.addItem(label, key)
+        self.kind.setCurrentIndex(max(0, self.kind.findData(cfg["personality"])))
+        form.addRow("Personality", self.kind)
         self.cat_name = QLineEdit(cfg["cat_name"])
         form.addRow("Cat's name", self.cat_name)
         self.size_box = QSpinBox(minimum=2, maximum=10, value=cfg["scale"])
@@ -833,6 +833,7 @@ class Settings(QDialog):
         self.moody = QCheckBox("She can get upset and ignore me", checked=cfg["moody"])
         for w in (self.idle, self.wander, self.theatrics, self.moody, self.top, self.auto):
             form.addRow(w)
+        tabs.addTab(self._servers_page(), "MCP")
         cancel = QPushButton("Cancel", clicked=self.reject, autoDefault=False)
         save = QPushButton("Save", objectName="go", clicked=self.accept, default=True)
         foot = QHBoxLayout()
@@ -845,6 +846,49 @@ class Settings(QDialog):
         self.provider.currentIndexChanged.connect(self._switch)
         self.provider.setCurrentIndex(max(0, self.provider.findData(cfg["provider"])))
         self._switch()
+
+    def _servers_page(self):
+        w = QWidget()
+        col = QVBoxLayout(w)
+        col.setContentsMargins(14, 14, 14, 14)
+        col.setSpacing(9)
+        col.addWidget(QLabel("MCP servers give her more tools. Paste their JSON here, the same that Claude Desktop and Cursor use:",
+                             wordWrap=True))
+        self.mcp = QPlainTextEdit(servers.show(config.load_servers()), placeholderText=servers.EXAMPLE, tabChangesFocus=True)
+        self.mcp.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.mcp.setMinimumHeight(190)
+        col.addWidget(self.mcp, 1)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Local servers run with your full permissions, so only add ones you trust.", objectName="small", wordWrap=True), 1)
+        row.addWidget(QPushButton("Save and connect", clicked=self.connect_servers, autoDefault=False))
+        col.addLayout(row)
+        self.mcp_state = QPlainTextEdit(readOnly=True)
+        self.mcp_state.setFixedHeight(92)
+        col.addWidget(self.mcp_state)
+        self.mcp_error = ""
+        self.watch = QTimer(self, interval=400, timeout=self.show_servers)
+        self.watch.start()
+        self.show_servers()
+        return w
+
+    def show_servers(self):
+        text = self.mcp_error or self.hub.report()
+        if text != self.mcp_state.toPlainText():
+            self.mcp_state.setPlainText(text)
+
+    def connect_servers(self):
+        """Returns False if what was typed makes no sense."""
+        try:
+            specs = servers.parse(self.mcp.toPlainText())
+            config.save_servers(specs)
+        except (ValueError, OSError) as e:
+            self.mcp_error = str(e)
+        else:
+            self.mcp_error = ""
+            self.trusted.clear()                    # a name may stand for something else now
+            self.hub.start(specs, sign_in=True)
+        self.show_servers()
+        return not self.mcp_error
 
     @staticmethod
     def _row(*widgets):
@@ -950,12 +994,19 @@ class Settings(QDialog):
                     self.fetch()
 
     def accept(self):
+        try:
+            changed = servers.parse(self.mcp.toPlainText()) != config.load_servers()
+        except ValueError:
+            changed = True
+        if changed and not self.connect_servers():
+            self.findChild(QTabWidget).setCurrentIndex(3)
+            return
         self._stash()
         self.cfg.update(provider=self.current, models=self.models, keys=self.keys, urls=self.urls, num_ctx=self.ctx.value(),
                         name=self.name.text().strip() or "Mochi", call_me=self.me.text().strip() or "senpai",
                         palette=self.palette_box.currentText(), scale=self.size_box.value(), searxng=self.searx.text().strip(),
                         idle_chatter=self.idle.isChecked(), wander=self.wander.isChecked(), cat_name=self.cat_name.text().strip() or "Mikan",
-                        moody=self.moody.isChecked(),
+                        moody=self.moody.isChecked(), personality=self.kind.currentData(),
                         theatrics=self.theatrics.isChecked(),
                         always_on_top=self.top.isChecked(), auto_approve=self.auto.isChecked())
         super().accept()
@@ -968,13 +1019,17 @@ class App(QObject):
         self.brain = brains.Brain(cfg)
         self.bond = bond.Bond(cfg)
         self.brain.note = self.bond.note
+        self.diary, self.reading = self.brain.diary, ""     # reading: whose diary she is in the middle of
         self.pokes, self.diff, self.popup, self.closed_at = [], "", None, 0.0
         self.girl, self.bubble, self.panel = Girl(cfg), Bubble(cfg), Panel(cfg)
         self.panel.show_face("neutral", False)
         self.last_touch = time.monotonic()
         self.steps_shown = 0
         for item in self.brain.transcript[-30:]:
-            self.panel.add("me" if item["role"] == "user" else "her", item["text"].split("\n(Tools I used:")[0])
+            if item.get("event"):
+                self.panel.add("tool", item["event"])
+            else:
+                self.panel.add("me" if item["role"] == "user" else "her", item["text"].split("\n(Tools I used:")[0])
 
         g, b, p = self.girl, self.brain, self.panel
         p.show_bond(self.bond)
@@ -985,7 +1040,9 @@ class App(QObject):
         g.dropped.connect(self.on_drop)
         g.moved.connect(lambda: self.bubble.isVisible() and self.bubble.place(g))
         g.menu.connect(self.menu)
-        self.bubble.clicked.connect(lambda: p.open_near(g))
+        g.shot.connect(self.shoot)
+        self.bubble.clicked.connect(self.on_bubble)
+        p.gun.connect(self.arm)
         p.send.connect(self.send)
         p.stop.connect(b.stop)
         p.decide.connect(self.on_decide)
@@ -1009,6 +1066,8 @@ class App(QObject):
         a = QGuiApplication.primaryScreen().availableGeometry()
         pos = QPoint(*cfg["pos"]) if cfg["pos"] else QPoint(a.right() - g.width() - 30, a.bottom() - g.height())
         g.move(clamp(QRect(pos, g.size())))
+        g.dead = self.bond.dead
+        g.step()
         g.show()
         self.cat = Cat(cfg, g)
         self.cat.menu.connect(self.cat_menu)
@@ -1025,16 +1084,29 @@ class App(QObject):
         self.watch.start()
         self.tray = None
         if QSystemTrayIcon.isSystemTrayAvailable():
-            icon = QPixmap.fromImage(pixel_scale(sprite.draw(cfg["palette"]).copy(8, 0, 48, 48), QSize(96, 96)))
-            self.tray = QSystemTrayIcon(QIcon(icon), self)
+            self.tray = QSystemTrayIcon(self.icon(), self)
             self.tray.activated.connect(lambda why: self.menu(QCursor.pos(), False) if why == QSystemTrayIcon.Context else self.toggle())
             self.tray.show()
-        if self.bond.sulking:
+        self.shotgun, self.scene, self.book = ending.Shotgun(g, cfg), ending.Scene(), ending.Book(cfg)
+        self.book.picked.connect(self.pick_up)
+        self.creator = self.reader = None
+        self.holster = QTimer(self, singleShot=True, interval=30_000, timeout=self.put_away)
+        self.notice = QTimer(self, singleShot=True, timeout=self.on_notice)
+        if self.diary.at("floor"):
+            self.book.lie(g)
+            self.notice.start(20_000)
+        b.hub.start(config.load_servers())
+        if self.bond.dead:
+            QTimer.singleShot(600, self.meet)
+        elif self.bond.sulking:
             self.rest()
         else:
             self.say(*persona.greeting(cfg), "wave")
         if not cfg["setup_done"]:
             QTimer.singleShot(600, self.settings)
+
+    def icon(self):
+        return QIcon(QPixmap.fromImage(pixel_scale(sprite.draw(self.cfg["palette"]).copy(8, 0, 48, 48), QSize(96, 96))))
 
     # ---- expression
     def pose(self, mood, action="idle"):
@@ -1043,6 +1115,8 @@ class App(QObject):
 
     def say(self, mood, text, action="idle"):
         self.bubble_text, diff, self.diff = text, self.diff, ""
+        if self.bond.dead:
+            return
         self.pose(mood, action)
         seconds = min(25, 3 + len(text) / 14)
         self.girl.talk(min(6, len(text) / 22))
@@ -1053,7 +1127,7 @@ class App(QObject):
     def rest(self):
         """Her resting pose: normal, or with her back to you."""
         self.panel.show_bond(self.bond)
-        if self.brain.busy:
+        if self.brain.busy or self.reading or self.girl.armed:
             return
         if self.bond.sulking:
             self.girl.stay()
@@ -1068,6 +1142,11 @@ class App(QObject):
         self.panel.show_bond(self.bond)
         diff = self.bond.love - before
         self.diff = f"\n♥ {diff:+d} ({self.bond.love}/100)" if diff else ""
+        if self.bond.over and diff:
+            self.diary.event("zero")
+            self.diff += "\nShotgun unlocked. Right-click her."
+        elif self.girl.armed and not self.bond.over:    # you made up with her at gunpoint
+            self.disarm()
 
     def react(self, lines, action="idle"):
         self.last_touch = time.monotonic()
@@ -1075,10 +1154,14 @@ class App(QObject):
             self.say(*persona.pick(lines, self.cfg), action)
 
     def annoy(self, how):
+        if self.bond.dead:
+            return
         was, before = self.bond.sulking, self.bond.love
         fresh = self.bond.annoy(how)
+        self.diary.event(how)
         self.changed(before)
         if fresh:
+            self.diary.event("sulk")
             self.react(persona.SULK)
         elif was:
             self.react(persona.IGNORE, "sulk")
@@ -1086,8 +1169,11 @@ class App(QObject):
             self.react({"drop": persona.DROP, "shake": persona.SHAKE, "poke": persona.POKE}[how])
 
     def please(self, how):
+        if self.bond.dead:
+            return
         before = self.bond.love
         result = self.bond.please(how)
+        self.diary.event("forgive" if result == "forgiven" else how)
         self.changed(before)
         if result == "sulking":
             self.react(persona.SOFTEN)
@@ -1098,6 +1184,8 @@ class App(QObject):
 
     def on_drop(self, hard):
         self.save()
+        if self.bond.dead:
+            return
         if hard:
             self.annoy("drop")
         elif self.bond.sulking:
@@ -1105,7 +1193,20 @@ class App(QObject):
         elif random.random() < 0.5:
             self.react(persona.PLACE)
 
+    def on_bubble(self):
+        if self.girl.armed:                         # you missed
+            return
+        if not self.bond.dead:
+            self.panel.open_near(self.girl)
+        elif self.book.isVisible():
+            self.pick_up()
+        else:
+            self.meet()
+
     def on_click(self):
+        if self.bond.dead:
+            self.meet()
+            return
         now = time.monotonic()
         self.pokes = [t for t in self.pokes if now - t < 2.5] + [now]
         if len(self.pokes) >= 5:
@@ -1120,7 +1221,7 @@ class App(QObject):
         self.panel.show_bond(self.bond)             # keeps the countdown fresh
         if self.brain.busy or self.panel.isVisible():
             self.last_touch = now
-        if self.bond.sulking:
+        if self.bond.sulking or self.bond.dead or self.reading or self.girl.armed or self.girl.acting:
             return
         if self.girl.action == "sulk":              # she got over it by herself
             self.rest()
@@ -1152,6 +1253,10 @@ class App(QObject):
         self.bubble.hide()
 
     def toggle(self):
+        if self.bond.dead:
+            self.meet()
+            return
+        self.put_away()
         self.note_window()
         self.last_touch = time.monotonic()
         if self.panel.isVisible():
@@ -1192,8 +1297,8 @@ class App(QObject):
         col = QVBoxLayout(top)
         col.setContentsMargins(10, 6, 10, 6)
         col.setSpacing(3)
-        col.addWidget(QLabel(self.cfg["name"], objectName="name", textFormat=Qt.PlainText))
-        if self.cfg["moody"]:
+        col.addWidget(QLabel(("R.I.P. " if self.bond.dead else "") + self.cfg["name"], objectName="name", textFormat=Qt.PlainText))
+        if self.cfg["moody"] and not self.bond.dead:
             row = QHBoxLayout()
             strip = QLabel()
             strip.setPixmap(hearts(self.bond.love))
@@ -1204,6 +1309,26 @@ class App(QObject):
         head.setDefaultWidget(top)
         m.addAction(head)
         m.addSeparator()
+        if self.bond.dead:
+            m.addAction("Make another girlfriend", self.later(self.meet))
+        else:
+            if self.girl.armed:
+                m.addAction("Put the shotgun away", self.put_away)
+            elif self.bond.over:
+                m.addAction("Get the shotgun", self.later(self.arm)).setEnabled(
+                    not self.brain.busy and not self.reading and not self.girl.acting)
+            self.fill_her_menu(m)
+        self.fill_diaries(m)
+        m.addSeparator()
+        if not on_wayland():
+            self.fill_cat_menu(m.addMenu(f"{self.cfg['cat_name']} the cat"))
+        m.addAction("Settings", self.later(self.settings)).setEnabled(not self.brain.busy)
+        if not self.bond.dead:
+            m.addAction("Forget this chat", self.later(self.ask_forget)).setEnabled(not self.brain.busy)
+        m.addSeparator()
+        m.addAction("Quit", self.later(self.quit))
+
+    def fill_her_menu(self, m):
         m.addAction("Close chat" if self.panel.isVisible() else "Chat", self.later(self.toggle))
         m.addAction("Headpat", lambda: self.please("pat"))
         m.addAction("Hug", lambda: self.please("hug"))
@@ -1214,13 +1339,15 @@ class App(QObject):
             roam.setCheckable(True)
             roam.setChecked(self.cfg["wander"])
             roam.toggled.connect(self.set_wander)
-        m.addSeparator()
-        if not on_wayland():
-            self.fill_cat_menu(m.addMenu(f"{self.cfg['cat_name']} the cat"))
-        m.addAction("Settings", self.later(self.settings)).setEnabled(not self.brain.busy)
-        m.addAction("Forget this chat", self.later(self.ask_forget)).setEnabled(not self.brain.busy)
-        m.addSeparator()
-        m.addAction("Quit", self.later(self.quit))
+
+    def fill_diaries(self, m):
+        """Those of her predecessors: on the floor, or already yours."""
+        if self.diary.at("floor"):
+            m.addAction("Pick up the diary", self.later(self.pick_up))
+        yours = self.diary.at("you")
+        shelf = m.addMenu("Diaries") if len(yours) > 1 else m
+        for book in yours:
+            shelf.addAction(f"Read {book['name']}'s diary", self.later(lambda book=book: self.read([book])))
 
     def ask_forget(self):
         if QMessageBox.question(None, "Forget?", "Delete this whole chat? She keeps the facts she remembers about you.") == QMessageBox.Yes:
@@ -1268,12 +1395,15 @@ class App(QObject):
             return
         if self.panel.isVisible():
             self.panel.hide()
-        accepted = Settings(self.cfg).exec()
+        accepted = Settings(self.cfg, self.brain).exec()
         first, self.cfg["setup_done"] = not self.cfg["setup_done"], True
         self.save()
         if accepted:
             self.brain.reset()
             self.girl.apply()
+            self.book.apply()
+            if self.book.isVisible():
+                self.book.lie(self.girl)
             self.panel.show_bond(self.bond)
             self.cat.apply()
             self.panel.apply()
@@ -1281,9 +1411,178 @@ class App(QObject):
         elif first and not self.cfg.model:
             self.say("sad", "No brain yet... right-click me and open Settings when you're ready, okay?")
 
+    # ---- the end of her, and the beginning of the next one
+    def arm(self):
+        """Only when nothing is left between you, and while nothing else is going on."""
+        if not self.bond.over or self.brain.busy or self.reading or self.girl.acting or self.girl.armed:
+            return
+        if self.scene.script:                       # she was about to go for a diary, that has to wait
+            self.scene.stop()
+            self.notice.start(20_000)
+        self.panel.hide()
+        self.girl.stay()
+        self.girl.arm(True)
+        self.shotgun.aim()
+        self.holster.start()
+        self.diary.event("gun")
+        self.react(persona.GUN)
+
+    def disarm(self):
+        self.holster.stop()
+        self.girl.arm(False)
+        self.shotgun.put_away()
+
+    def put_away(self):
+        if self.girl.armed:
+            self.disarm()
+            self.diary.event("spared")
+            self.react(persona.SPARED)
+
+    def shoot(self):
+        """Everything is settled before the show starts, so quitting in the middle changes nothing."""
+        for timer in (self.holster, self.calm, self.notice):
+            timer.stop()
+        self.girl.arm(False)
+        self.bubble.hide()
+        self.diary.fall()
+        try:
+            config.archive(self.cfg)
+        except OSError as e:
+            self.panel.add("error", f"I couldn't save that: {e}")
+        self.brain.clear()
+        self.panel.items.clear()
+        self.panel.stream("")
+        self.bond.die()
+        self.shotgun.fire(self.book, self.after)
+
+    def after(self):
+        """The smoke has cleared."""
+        if self.book.isVisible():
+            self.bubble.say(f"{self.cfg['name']}'s diary! Click to pick it up.", self.book, 12)
+        QTimer.singleShot(2500, self.meet)
+
+    def meet(self):
+        """Not a modal window, so that the diary can still be picked up."""
+        if not self.bond.dead:
+            return
+        if not self.creator:
+            self.creator = ending.NewGirl(self.cfg)
+            self.creator.finished.connect(self.arrive)
+        self.creator.show()
+        self.creator.raise_()
+        self.creator.activateWindow()
+
+    def arrive(self, result):
+        window, self.creator = self.creator, None
+        window.deleteLater()
+        if result != QDialog.Accepted:
+            return                                  # the gravestone opens it again
+        self.cfg.update(window.choice())
+        self.save()
+        self.bond.restart()
+        self.diary.event("first")
+        self.girl.dead = False
+        self.girl.step()
+        self.panel.apply()
+        self.panel.show_bond(self.bond)
+        if self.tray:
+            self.tray.setIcon(self.icon())
+        self.last_touch = time.monotonic()
+        self.next_chat = self.last_touch + random.randint(600, 1500)
+        self.say(*persona.pick(persona.HELLO, self.cfg), "wave")
+        if self.diary.at("floor"):
+            self.notice.start(20_000)
+
+    # ---- whoever gets to the diary first
+    def pick_up(self):
+        books = self.diary.at("floor")
+        self.book.hide()
+        self.diary.move(books, "you")
+        if self.bond.dead:                          # the bubble was pointing at it
+            self.bubble.hide()
+        self.read(books)
+
+    def read(self, books):
+        if not books:
+            return
+        if self.reader:
+            self.reader.close()
+        window = self.reader = ending.Reader(books, self.cfg)
+        window.finished.connect(lambda result: self.put_back(books) if result == window.BACK else None)
+        window.show()
+        window.raise_()
+        window.activateWindow()
+
+    def put_back(self, books):
+        self.diary.move(books, "floor")
+        self.book.lie(self.girl)
+        self.notice.start(20_000)
+
+    def on_notice(self):
+        """She sees it, unless she is busy with something else right now."""
+        g = self.girl
+        if self.bond.dead or not self.diary.at("floor"):
+            return
+        if (self.brain.busy or self.panel.isVisible() or self.bond.sulking or self.popup and self.popup.isVisible()
+                or g.armed or g.acting or g.start is not None or g.fall_speed is not None):
+            self.notice.start(3000)
+            return
+        g.stay()
+        self.react(persona.NOTICE)
+        self.scene.play(self.fetch())
+
+    def fetch(self):
+        for _ in range(60):                         # your last chance
+            yield
+        while self.girl.start is not None or self.girl.fall_speed is not None:      # you are carrying her
+            yield
+        if not on_wayland():
+            self.girl.stay()
+            yield from ending.walk_to(self.girl, self.book)
+        while self.brain.busy:                      # you started talking to her meanwhile
+            yield
+        books = self.diary.at("floor")
+        if not books:
+            self.react(persona.CAUGHT)
+            return
+        self.reading = " and ".join(b["name"] for b in books)
+        self.diary.move(books, "her")               # from now on she knows everything in it
+        self.diary.event("found", e=self.reading)
+        self.book.hide()
+        self.bubble.hide()
+        self.calm.stop()
+        self.panel.add("tool", f"she found {self.reading}'s diary and is reading it")
+        self.panel.set_busy(True)
+        self.panel.status("reading...")
+        self.pose("surprised", "read")
+        QTimer.singleShot(4500, self.think_about_it)
+
+    def think_about_it(self):
+        """The model decides what she makes of it. Without one she has a line ready."""
+        if self.brain.busy:
+            QTimer.singleShot(1000, self.think_about_it)
+        elif self.cfg.model:
+            self.brain.reset()                      # the diary is part of her instructions now
+            self.brain.send(persona.JUST_FOUND.format(ex=self.reading, user=self.cfg["call_me"]),
+                            event=f"she found {self.reading}'s diary and read it")
+        else:
+            self.digest(-7, *persona.pick(persona.READ, self.cfg, e=self.reading))
+
+    def digest(self, points, mood, text):
+        self.reading = ""
+        self.panel.set_busy(False)
+        before = self.bond.love
+        self.bond.shock(points)
+        self.changed(before)
+        self.panel.add("her", text)
+        if self.diff:
+            self.panel.add("tool", "relationship" + self.diff.replace("\n", " "))
+        self.say(mood, text)
+
+    # ---- talking
     def send(self, text, angry=False):
         self.last_touch = time.monotonic()
-        if self.brain.busy:
+        if self.brain.busy or self.reading:
             return
         angry = angry or bool(bond.SCOLD.search(text))
         sulk = self.bond.sulking and not angry
@@ -1311,6 +1610,7 @@ class App(QObject):
         if angry:
             before = self.bond.love
             self.bond.annoy("scold")                # if this was too much she sulks once the work is done
+            self.diary.event("scold")
             self.changed(before)
             mood, line = persona.pick(persona.SCOLDED, self.cfg)
             self.panel.add("her", line)
@@ -1328,6 +1628,9 @@ class App(QObject):
         self.brain.stop()
         self.stage.finish("She was closed.")
         self.save()
+        for w in QApplication.topLevelWidgets():
+            w.hide()
+        self.brain.hub.close()
         QApplication.quit()
 
     # ---- from the brain
@@ -1346,14 +1649,14 @@ class App(QObject):
         if self.panel.live:
             self.panel.add("her", self.panel.live)
             self.steps_shown += 1
-        line = f"{VERBS.get(name, name)} {brief}".strip()
+        line = f"{VERBS.get(name) or name.replace('__', ': ', 1)} {brief}".strip()
         self.panel.add("tool", line)
         self.panel.status(line[:34])
-        self.pose("neutral", "work")
+        self.pose("neutral", "read" if name == "write_diary" else "work")
 
-    def on_ask(self, title, detail):
+    def on_ask(self, title, detail, lasting):
         self.pose("surprised")
-        self.panel.ask(title, detail)
+        self.panel.ask(title, detail, lasting)
         self.panel.status("needs your OK")
         self.panel.open_near(self.girl)
 
@@ -1376,18 +1679,25 @@ class App(QObject):
     def on_done(self, text):
         # Earlier steps are already in the log, so add only the last one.
         last = self.panel.live or (persona.split_mood(self.brain.said[-1])[0] if self.brain.said else "") or "..."
-        self.panel.add("her", last)
+        if self.reading:
+            self.digest(-7 if self.brain.love is None else self.brain.love, self.girl.mood, last)
+            return
         self.panel.set_busy(False)
+        if self.panel.live or len(self.brain.said) > self.steps_shown or not self.brain.said:
+            self.panel.add("her", last)             # else she had nothing to add after her last tool
         result, before = "happy", self.bond.love
         if not self.brain.angry:                    # scolding already had its price
             points = self.brain.love
             if points is None:                      # small models sometimes forget the tag
                 points = (3 if bond.SORRY.search(getattr(self, "asked", "")) else 0) if self.brain.sulk else 1
             result = self.bond.judge(points)
+            if points <= -4:
+                self.diary.event("words")
         self.changed(before)
         if self.diff and result != "happy" or abs(self.bond.love - before) > 1:
             self.panel.add("tool", "relationship" + self.diff.replace("\n", " "))
         if result == "sulk":
+            self.diary.event("sulk")
             self.panel.add("her", self.quip(persona.SULK))
         elif result == "forgiven":
             self.panel.add("her", self.quip(persona.FORGIVE, "hug"))
@@ -1410,4 +1720,7 @@ class App(QObject):
             self.panel.add("her", self.panel.live)
         self.panel.add("error", text)
         self.panel.set_busy(False)
+        if self.reading:                            # she can react to the diary without a model too
+            self.digest(-7, *persona.pick(persona.READ, self.cfg, e=self.reading))
+            return
         self.say("sad", text)
